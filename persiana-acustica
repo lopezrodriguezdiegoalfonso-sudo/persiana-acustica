@@ -1,0 +1,577 @@
+/*
+ * Persiana acustica: firmware integrado (version para anexo)
+ * ESP32-S3 + DRV8825 + NEMA 17 (1/32) + AS5600 + INMP441
+ *
+ *   tareaMotor     nucleo 1, prio 3   lazo interno: encoder, rampa y pasos
+ *   tareaAcustica  nucleo 0, prio 2   I2S, ponderacion A, eventos, difuso
+ *   tareaRed       nucleo 0, prio 1   MQTT, monitor serie, publicaciones
+ *
+ * Convencion: 0 grados = persiana cerrada, 90 = abierta.
+ * Se omiten credenciales y rutinas de instrumentacion del banco de pruebas.
+ */
+#include <Arduino.h>
+#include <WiFi.h>
+#include <WiFiClientSecure.h>
+#include <PubSubClient.h>
+#include <AccelStepper.h>
+#include <Wire.h>
+#include <Preferences.h>
+#include <math.h>
+#include "driver/i2s_std.h"
+
+// ===================== RED =====================
+const char* ssid = "********";        const char* password = "********";
+const char* mqtt_server = "********"; const int mqtt_port = 8883;
+const char* mqtt_user = "********";   const char* mqtt_pass = "********";
+
+const char* T_ANGULO   = "casa/persiana/angulo";
+const char* T_COMANDO  = "casa/persiana/comando";
+const char* T_ESTADO   = "casa/persiana/estado";
+const char* T_CONEXION = "casa/persiana/conexion";
+const char* T_MODO     = "casa/persiana/modo";      // retenido
+const char* T_OBJETIVO = "casa/persiana/objetivo";  // retenido, QoS 1
+const char* T_ACUSTICA = "casa/persiana/acustica";  // "ventana" 10 s, "nivel" 1 s
+
+// ===================== PINES =====================
+#define STEP_PIN 12
+#define DIR_PIN 14
+#define ENABLE_PIN 15
+#define AS5600_ADDR 0x36
+#define AS5600_RAW 0x0C
+#define I2C_SDA 8
+#define I2C_SCL 9
+#define PIN_SCK 4
+#define PIN_WS 5
+#define PIN_SD 6
+
+// ===================== LAZO INTERNO =====================
+const float ENC_0 = 228, ENC_90 = 318;           // encoder con lamas cerradas / abiertas
+const float RELACION = (ENC_90 - ENC_0) / 90.0;
+const float Kp = 20.0;          // pasos/s por grado
+const int   MARGEN_ERROR = 1;   // banda muerta, grados de encoder
+const float BETA = 0.2;         // filtro exponencial del encoder
+const float VEL_MAX = 1200.0;   // pasos/s (67.5 grados/s)
+const float ACEL_MAX = 3000.0;  // pasos/s^2
+
+// ===================== ADQUISICION =====================
+constexpr uint32_t FS = 48000;
+constexpr size_t   BLOQUE = FS / 8;            // 125 ms
+constexpr float    DT_BLOQUE = 0.125f;
+constexpr int      BLOQUES_DESC = 16, BLOQUES_CAL = 40;
+constexpr int      VENTANA_SEG = 10, BLOQUES_VENTANA = VENTANA_SEG * 8;
+constexpr int      BLOQUES_NIVEL = 8;          // nivel de 1 s para el panel
+const float ALFA_FAST = 1.0f - expf(-1.0f / (0.125f * (float)FS));
+constexpr double OFFSET_TEORICO = 123.01;
+
+// Mascara del actuador: se descarta el bloque con pasos y 4 mas (4 tau).
+constexpr int BLOQUES_GUARDA = 4, BLOQUES_MINIMOS = BLOQUES_VENTANA / 2;
+
+// Eventos (ISO/PAS 1996-3): P = 3 log OR + 2 log LD, KI = 1.8 (P - 5)
+constexpr float UMBRAL_ONSET = 10.0f, LD_MINIMO = 1.0f, KI_MAX = 12.0f;
+const float DECAY_KI = expf(-DT_BLOQUE / 40.0f);  // tau = 40 s
+constexpr int VENTANAS_REP = 6;                    // repeticion en 60 s
+
+// ===================== OBJETIVO Y PLANTA =====================
+constexpr float OBJ_MIN = 25.0f, OBJ_MAX = 90.0f;
+constexpr float ATEN_ABIERTA = 1.12f;
+constexpr int N_CURVA = 8;
+const float CURVA_ANG[N_CURVA]  = { 70, 60, 50, 40, 30, 20, 10, 0 };
+const float CURVA_ATEN[N_CURVA] = { 0.00f, 0.38f, 0.86f, 1.52f, 2.73f, 2.77f, 3.15f, 5.44f };
+constexpr float A_MAX = 5.44f;
+
+// ===================== CONTROLADOR DIFUSO =====================
+constexpr int N_E = 5, N_K = 3, N_O = 5, N_U = 121;
+const float C_E[N_E] = { 0.00f, 1.36f, 2.72f, 4.08f, 5.44f };  constexpr float S_E = 0.5775f;
+const float C_K[N_K] = { 0.0f, 6.0f, 12.0f };                   constexpr float S_K = 1.8018f;
+const float C_O[N_O] = { -0.0952f, 1.36f, 2.72f, 4.08f, 5.5352f }; constexpr float S_O = 0.4352f;
+constexpr float U_MIN = -1.8360f, U_MAX = 7.2760f;
+const uint8_t REGLAS[N_E][N_K] = {   // min(i + j, 4)
+  {0,1,2}, {1,2,3}, {2,3,4}, {3,4,4}, {4,4,4} };
+constexpr float UMBRAL_CERRAR = 0.41f, UMBRAL_ABRIR = 1.20f;
+
+// ===================== ESTRUCTURAS =====================
+struct BiquadF {
+  float b0 = 1, b1 = 0, b2 = 0, a1 = 0, a2 = 0, z1 = 0, z2 = 0;
+  inline float proc(float x) {
+    float y = b0 * x + z1;
+    z1 = b1 * x - a1 * y + z2;
+    z2 = b2 * x - a2 * y;
+    return y;
+  }
+  void fijar(float B0, float B1, float B2, float A1, float A2) {
+    b0 = B0; b1 = B1; b2 = B2; a1 = A1; a2 = A2; z1 = z2 = 0;
+  }
+};
+struct BloqueadorCD {
+  float x1 = 0, y1 = 0;
+  inline float proc(float x) { float y = x - x1 + 0.9995f * y1; x1 = x; y1 = y; return y; }
+};
+struct Ventana {
+  uint32_t n;
+  float LAeq, exceso, KI, Areq, angulo;
+  bool  mueve, valida, saturado;
+  int   eventos, limpios;
+};
+
+// ===================== GLOBALES =====================
+AccelStepper stepper(AccelStepper::DRIVER, STEP_PIN, DIR_PIN);
+WiFiClientSecure espClient;
+PubSubClient client(espClient);
+Preferences prefsCal, prefsCfg;
+SemaphoreHandle_t muxSerial;
+i2s_chan_handle_t rx_handle;
+static int32_t buf[BLOQUE];
+
+float anguloObjetivo = 0, anguloFiltrado = 0, velActual = 0;   // grados de encoder
+bool primeraLectura = true;
+uint32_t tUltimoControl = 0;
+
+BiquadF ponA[3];
+BloqueadorCD dc;
+float MO[N_O][N_U], UNIV[N_U];
+double offsetDB = OFFSET_TEORICO;
+float objetivoDBA = 40.0f, atenVentana = 0.0f;
+
+float nivelAnt = -999.0f, nivelPie = 0, nivelPico = 0;
+bool  enEvento = false;
+int   bloquesSubiendo = 0, eventosVentana = 0, ventanasMinimas = 2, iHist = 0;
+float kiRetenido = 0, kiBruto = 0;
+bool  histEventos[VENTANAS_REP] = { false };
+float anguloComandado = NAN, atenComandada = NAN;
+uint32_t ventanas = 0;
+
+bool calibrando = false, saturo = false;
+double calRef = 0, calSuma = 0;
+int calCont = 0, descartar = BLOQUES_DESC, guardaBloques = 0;
+
+double sumaA = 0, sumaNivel = 0;
+uint32_t nMuestras = 0, nNivel = 0;
+float fast = 0;
+int bloquesHechos = 0, bloquesLimpios = 0, bloquesNivel = 0;
+bool nivelSucio = false;
+
+// ---- Compartido entre nucleos (float de 32 bits: lectura/escritura atomica) ----
+volatile bool  modoAuto = false, enMovimiento = false;
+volatile float objetivoLamaPedido = NAN;  volatile bool hayNuevoObjetivo = false;   // acustica -> motor
+volatile bool  movioEnBloque = false;                                               // motor -> acustica
+volatile bool  motorLlego = false;        volatile float lamaAlLlegar = 0;          // motor -> red
+volatile bool  pedirParo = false, pedirLiberar = false;                             // red -> motor
+volatile bool  hayVentana = false;        Ventana ultima;                           // acustica -> red
+volatile bool  hayNivel = false, nivelLimpio = true;  volatile float nivelRapido = NAN;
+
+// ===================== UTILIDADES =====================
+#define SERIAL_PRINTF(...) do { xSemaphoreTake(muxSerial, portMAX_DELAY); \
+  Serial.printf(__VA_ARGS__); xSemaphoreGive(muxSerial); } while (0)
+
+float lamaAEncoder(float l) { return ENC_0 + RELACION * l; }
+float encoderALama(float e) { return (e - ENC_0) / RELACION; }
+inline double aDB(double e) { return 10.0 * log10(e + 1e-20) + offsetDB; }
+
+void pedirAnguloLama(float l) {          // unica entrada de referencias
+  objetivoLamaPedido = constrain(l, 0.0f, 90.0f);
+  hayNuevoObjetivo = true;
+}
+void publicarEstado(const String& m) { if (client.connected()) client.publish(T_ESTADO, m.c_str()); }
+
+// ===================== TAREA 1: MOTOR =====================
+void leerEncoder() {
+  Wire.beginTransmission(AS5600_ADDR);
+  Wire.write(AS5600_RAW);
+  if (Wire.endTransmission(false) != 0) return;
+  Wire.requestFrom(AS5600_ADDR, 2);
+  if (Wire.available() >= 2) {
+    int raw = ((Wire.read() << 8) | Wire.read()) & 0x0FFF;
+    float ang = raw * 360.0f / 4096.0f;
+    anguloFiltrado = primeraLectura ? ang : (1 - BETA) * anguloFiltrado + BETA * ang;
+    primeraLectura = false;
+  }
+}
+
+void detenerMotor(bool liberar) {
+  stepper.setSpeed(0);
+  velActual = 0;
+  enMovimiento = false;
+  if (liberar) { stepper.disableOutputs(); digitalWrite(ENABLE_PIN, HIGH); }
+}
+
+void tareaMotor(void*) {
+  for (;;) {
+    if (pedirParo || pedirLiberar) {
+      bool liberar = pedirLiberar;
+      pedirParo = false; pedirLiberar = false; hayNuevoObjetivo = false;
+      detenerMotor(liberar);
+    }
+    if (hayNuevoObjetivo) {
+      hayNuevoObjetivo = false;
+      float lama = objetivoLamaPedido;
+      if (!isnan(lama)) {
+        digitalWrite(ENABLE_PIN, LOW); stepper.enableOutputs();
+        anguloObjetivo = lamaAEncoder(lama);
+        if (!enMovimiento) velActual = 0;      // la rampa parte de cero
+        tUltimoControl = micros();
+        enMovimiento = true;
+      }
+    }
+
+    leerEncoder();
+    if (!enMovimiento) { vTaskDelay(1); continue; }   // quieto: cede el nucleo
+
+    float error = anguloObjetivo - anguloFiltrado;
+    if (fabsf(error) <= MARGEN_ERROR) {
+      detenerMotor(false);                            // retiene par
+      lamaAlLlegar = encoderALama(anguloFiltrado);
+      motorLlego = true;
+      continue;
+    }
+
+    float velDeseada = constrain(Kp * error, -VEL_MAX, VEL_MAX);
+    uint32_t ahora = micros();
+    float dt = fminf((ahora - tUltimoControl) / 1e6f, 0.05f);
+    tUltimoControl = ahora;
+    float dvMax = ACEL_MAX * dt;
+    velActual += constrain(velDeseada - velActual, -dvMax, dvMax);
+
+    stepper.setSpeed(velActual);
+    stepper.runSpeed();
+    movioEnBloque = true;                             // bandera pegajosa
+  }
+}
+
+// ===================== TAREA 2: CADENA ACUSTICA =====================
+void prepararPonderacionA() {   // IEC 61672-1, bilineal a 48 kHz
+  ponA[0].fijar(+2.3430059287e-01f, -4.6860118573e-01f, +2.3430059287e-01f,
+                -2.2455845806e-01f, +1.2606625272e-02f);
+  ponA[1].fijar(1.0f, -2.0f, 1.0f, -1.9946144560e+00f, +9.9462170701e-01f);
+  ponA[2].fijar(1.0f, +2.0f, 1.0f, -1.8938704947e+00f, +8.9515976909e-01f);
+}
+
+float gauss(float x, float c, float s) { float d = x - c; return expf(-(d * d) / (2 * s * s)); }
+
+// Mamdani: min-min-max, centroide
+float difuso(float E, float KI) {
+  float wE[N_E], wK[N_K];
+  for (int i = 0; i < N_E; i++) wE[i] = gauss(E, C_E[i], S_E);
+  for (int j = 0; j < N_K; j++) wK[j] = gauss(KI, C_K[j], S_K);
+
+  static float ag[N_U];
+  for (int u = 0; u < N_U; u++) ag[u] = 0;
+  for (int i = 0; i < N_E; i++)
+    for (int j = 0; j < N_K; j++) {
+      float w = fminf(wE[i], wK[j]);
+      if (w <= 1e-6f) continue;
+      const float* m = MO[REGLAS[i][j]];
+      for (int u = 0; u < N_U; u++) ag[u] = fmaxf(ag[u], fminf(w, m[u]));
+    }
+
+  float num = 0, den = 0;
+  for (int u = 0; u < N_U; u++) { num += ag[u] * UNIV[u]; den += ag[u]; }
+  return den < 1e-9f ? 0 : num / den;
+}
+
+// Tabla de inversion: atenuacion pedida -> angulo de lamas
+float invertir(float a) {
+  if (a <= CURVA_ATEN[0]) return CURVA_ANG[0];
+  for (int i = 0; i < N_CURVA - 1; i++)
+    if (a <= CURVA_ATEN[i + 1]) {
+      float t = (a - CURVA_ATEN[i]) / (CURVA_ATEN[i + 1] - CURVA_ATEN[i]);
+      return CURVA_ANG[i] + t * (CURVA_ANG[i + 1] - CURVA_ANG[i]);
+    }
+  return CURVA_ANG[N_CURVA - 1];
+}
+
+void cerrarEvento() {
+  float LD = nivelPico - nivelPie;
+  float OR = LD / (bloquesSubiendo * DT_BLOQUE);
+  enEvento = false; bloquesSubiendo = 0;
+  if (LD < LD_MINIMO || OR < UMBRAL_ONSET) return;
+  float P = 3 * log10f(OR) + 2 * log10f(LD);
+  if (P <= 5) return;
+  eventosVentana++;
+  kiBruto = fmaxf(kiBruto, 1.8f * (P - 5));   // retencion de pico
+}
+
+void procesarBloque(float nivel) {   // detector de ataque, solo bloques limpios
+  if (nivelAnt > -900) {
+    float pend = (nivel - nivelAnt) / DT_BLOQUE;
+    if (!enEvento) {
+      if (pend >= UMBRAL_ONSET) { enEvento = true; nivelPie = nivelAnt; nivelPico = nivel; bloquesSubiendo = 1; }
+    } else if (nivel > nivelPico) { nivelPico = nivel; bloquesSubiendo++; }
+    else cerrarEvento();
+  }
+  nivelAnt = nivel;
+}
+
+void cerrarVentana() {
+  Ventana v = {};
+  v.LAeq = v.exceso = NAN;
+  v.n = ++ventanas;
+  v.limpios = bloquesLimpios;
+  v.eventos = eventosVentana;
+  v.valida = bloquesLimpios >= BLOQUES_MINIMOS && nMuestras > 0;
+
+  // KI solo se aplica si hubo eventos en ventanasMinimas de las ultimas 6
+  histEventos[iHist] = eventosVentana > 0;
+  iHist = (iHist + 1) % VENTANAS_REP;
+  int con = 0;
+  for (int i = 0; i < VENTANAS_REP; i++) con += histEventos[i];
+  if (con >= ventanasMinimas) kiRetenido = fmaxf(kiRetenido, kiBruto);
+  v.KI = fminf(kiRetenido, KI_MAX);
+
+  v.Areq = atenComandada;
+  v.angulo = anguloComandado;
+  if (v.valida) {                    // ventana invalida: se publica, no decide
+    v.LAeq   = aDB(sumaA / nMuestras);
+    v.exceso = v.LAeq - atenVentana - ATEN_ABIERTA - objetivoDBA;
+    v.saturado = v.exceso > A_MAX;
+    float E = constrain(v.exceso, 0.0f, A_MAX);
+    float Areq = constrain(difuso(E, v.KI), 0.0f, A_MAX);
+
+    // Umbral asimetrico sobre la atenuacion pedida
+    float umbral = (isnan(atenComandada) || Areq > atenComandada) ? UMBRAL_CERRAR : UMBRAL_ABRIR;
+    v.mueve = isnan(atenComandada) || fabsf(Areq - atenComandada) >= umbral;
+    if (v.mueve) {
+      atenComandada = v.Areq = Areq;
+      anguloComandado = v.angulo = invertir(Areq);
+      if (modoAuto) pedirAnguloLama(v.angulo);
+    }
+  }
+  ultima = v;
+  hayVentana = true;
+}
+
+static bool IRAM_ATTR alDesbordar(i2s_chan_handle_t, i2s_event_data_t*, void*) { return false; }
+
+void iniciarI2S() {
+  i2s_chan_config_t cc = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_0, I2S_ROLE_MASTER);
+  cc.dma_desc_num = 16; cc.dma_frame_num = 480;
+  ESP_ERROR_CHECK(i2s_new_channel(&cc, NULL, &rx_handle));
+  i2s_std_config_t sc = {
+    .clk_cfg  = I2S_STD_CLK_DEFAULT_CONFIG(FS),
+    .slot_cfg = I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_32BIT, I2S_SLOT_MODE_MONO),
+    .gpio_cfg = { .mclk = I2S_GPIO_UNUSED, .bclk = (gpio_num_t)PIN_SCK, .ws = (gpio_num_t)PIN_WS,
+                  .dout = I2S_GPIO_UNUSED, .din = (gpio_num_t)PIN_SD,
+                  .invert_flags = { .mclk_inv = false, .bclk_inv = false, .ws_inv = false } },
+  };
+  sc.slot_cfg.slot_mask = I2S_STD_SLOT_LEFT;
+  ESP_ERROR_CHECK(i2s_channel_init_std_mode(rx_handle, &sc));
+  ESP_ERROR_CHECK(i2s_channel_enable(rx_handle));
+}
+
+void tareaAcustica(void*) {
+  for (;;) {
+    size_t bytes = 0;
+    i2s_channel_read(rx_handle, buf, sizeof(buf), &bytes, portMAX_DELAY);
+    size_t n = bytes / sizeof(int32_t);
+    if (n == 0) continue;
+
+    // ---- Energia del bloque: Z, A y ponderacion temporal rapida ----
+    float sA = 0, sZ = 0, fBloque = 0;
+    for (size_t i = 0; i < n; i++) {
+      int32_t s24 = buf[i] >> 8;
+      if (s24 > 8300000 || s24 < -8300000) saturo = true;
+      float x = dc.proc(s24 / 8388608.0f);
+      sZ += x * x;
+      float a = ponA[2].proc(ponA[1].proc(ponA[0].proc(x)));
+      sA += a * a;
+      fast += (a * a - fast) * ALFA_FAST;
+      fBloque = fmaxf(fBloque, fast);
+    }
+
+    if (descartar > 0) { descartar--; saturo = false; fast = 0; continue; }
+
+    // ---- Calibracion contra tono de referencia ----
+    if (calibrando) {
+      calSuma += (double)sZ / n;
+      if (++calCont >= BLOQUES_CAL) {
+        offsetDB = calRef - 10.0 * log10(calSuma / calCont);
+        prefsCal.putDouble("offset", offsetDB);
+        SERIAL_PRINTF("# Calibracion: offset %.2f dB%s\n", offsetDB, saturo ? " (saturo)" : "");
+        calibrando = false; saturo = false;
+      }
+      continue;
+    }
+
+    // ---- Mascara del ruido del actuador ----
+    bool movio = movioEnBloque;
+    movioEnBloque = false;
+    if (movio) guardaBloques = BLOQUES_GUARDA + 1;
+    bool limpio = (guardaBloques == 0);
+    if (guardaBloques > 0) guardaBloques--;
+
+    // ---- Nivel de 1 s para el panel (todos los bloques) ----
+    sumaNivel += sA; nNivel += n;
+    nivelSucio |= !limpio;
+    if (++bloquesNivel >= BLOQUES_NIVEL) {
+      nivelRapido = aDB(sumaNivel / nNivel);
+      nivelLimpio = !nivelSucio;
+      hayNivel = true;
+      sumaNivel = 0; nNivel = 0; bloquesNivel = 0; nivelSucio = false;
+    }
+
+    kiRetenido *= DECAY_KI;
+    kiBruto    *= DECAY_KI;
+
+    if (limpio) {
+      sumaA += sA; nMuestras += n;
+      procesarBloque(aDB(fBloque));
+      bloquesLimpios++;
+    } else {                         // invalida la pendiente al reanudar
+      enEvento = false; bloquesSubiendo = 0; nivelAnt = -999.0f;
+    }
+    saturo = false;
+
+    if (++bloquesHechos >= BLOQUES_VENTANA) {
+      cerrarVentana();
+      sumaA = 0; nMuestras = 0; bloquesHechos = 0; bloquesLimpios = 0; eventosVentana = 0;
+    }
+  }
+}
+
+// ===================== TAREA 3: RED Y SERIE =====================
+void publicarVentana(const Ventana& v) {
+  char ang[12], b[280];
+  if (isfinite(v.angulo)) snprintf(ang, sizeof(ang), "%.1f", v.angulo);
+  else strcpy(ang, "null");
+  const char* modo = modoAuto ? "auto" : "manual";
+  if (v.valida)
+    snprintf(b, sizeof(b), "{\"tipo\":\"ventana\",\"objetivo\":%.1f,\"modo\":\"%s\",\"angulo\":%s,"
+             "\"exceso\":%.2f,\"saturado\":%s,\"LAeq\":%.2f,\"KI\":%.2f,\"valida\":true,\"limpios\":%d}",
+             objetivoDBA, modo, ang, v.exceso, v.saturado ? "true" : "false", v.LAeq, v.KI, v.limpios);
+  else
+    snprintf(b, sizeof(b), "{\"tipo\":\"ventana\",\"objetivo\":%.1f,\"modo\":\"%s\",\"angulo\":%s,"
+             "\"valida\":false,\"limpios\":%d}", objetivoDBA, modo, ang, v.limpios);
+  if (client.connected()) client.publish(T_ACUSTICA, b);
+  // Registro CSV: vent,LAeq,exceso,KI,eventos,Areq,angulo,mueve,valida,limpios
+  SERIAL_PRINTF("%lu,%.2f,%.2f,%.2f,%d,%.3f,%.1f,%d,%d,%d\n", (unsigned long)v.n, v.LAeq,
+                v.exceso, v.KI, v.eventos, v.Areq, v.angulo, v.mueve, v.valida, v.limpios);
+}
+
+void fijarObjetivo(float v) {
+  objetivoDBA = constrain(v, OBJ_MIN, OBJ_MAX);
+  prefsCfg.putFloat("objetivo", objetivoDBA);
+  publicarEstado("Objetivo " + String(objetivoDBA, 1) + " dBA");
+}
+
+void fijarModo(bool nuevo) {
+  if (nuevo != modoAuto) {
+    modoAuto = nuevo;
+    prefsCfg.putBool("auto", modoAuto);
+    if (modoAuto) { atenComandada = NAN; anguloComandado = NAN; }  // olvida la posicion manual
+  }
+  publicarEstado(modoAuto ? "Modo automatico" : "Modo manual");
+}
+
+void procesarComando(String cmd) {
+  cmd.replace("\"", ""); cmd.trim(); cmd.toLowerCase();
+  float arg = cmd.substring(cmd.indexOf(' ') + 1).toFloat();
+  if      (cmd == "stop") pedirParo = true;
+  else if (cmd == "free") pedirLiberar = true;
+  else if (cmd == "home") pedirAnguloLama(90);
+  else if (cmd.startsWith("ang ")) pedirAnguloLama(arg);
+  else if (cmd == "auto" || cmd == "manual") {
+    bool a = (cmd == "auto");
+    if (client.connected()) client.publish(T_MODO, a ? "true" : "false", true);
+    fijarModo(a);
+  }
+  else if (cmd.startsWith("objetivo ") && arg >= OBJ_MIN && arg <= OBJ_MAX) fijarObjetivo(arg);
+  else if (cmd.startsWith("ventana ") && arg >= 0 && arg <= 60) {
+    atenVentana = arg; prefsCfg.putFloat("ventana", atenVentana);
+  }
+  else if (cmd.startsWith("repeticion ") && arg >= 1 && arg <= VENTANAS_REP) ventanasMinimas = (int)arg;
+  else if (cmd.startsWith("cal ") && arg >= 40 && arg <= 120) {
+    calRef = arg; calSuma = 0; calCont = 0; descartar = BLOQUES_DESC; calibrando = true;
+  }
+  else if (cmd == "pos")
+    SERIAL_PRINTF("Encoder %.2f  Lamas %.2f\n", anguloFiltrado, encoderALama(anguloFiltrado));
+  else SERIAL_PRINTF("# Comando no reconocido: %s\n", cmd.c_str());
+}
+
+void callback(char* topic, byte* payload, unsigned int len) {
+  String t(topic), msg;
+  for (unsigned int i = 0; i < len; i++) msg += (char)payload[i];
+  msg.replace("\"", ""); msg.trim();
+
+  if (t == T_ANGULO) { if (!modoAuto) pedirAnguloLama(msg.toFloat()); }
+  else if (t == T_OBJETIVO) {
+    float v = msg.toFloat();
+    if (msg.length() > 0 && v >= OBJ_MIN && v <= OBJ_MAX) fijarObjetivo(v);
+  }
+  else if (t == T_MODO) { msg.toLowerCase(); fijarModo(msg == "true" || msg == "1" || msg == "auto"); }
+  else if (t == T_COMANDO) procesarComando(msg);
+}
+
+void reconnect() {
+  static uint32_t ultimo = 0;
+  if (millis() - ultimo < 5000 || WiFi.status() != WL_CONNECTED) return;
+  ultimo = millis();
+  String id = "ESP32-" + String(ESP.getEfuseMac(), HEX);
+  if (client.connect(id.c_str(), mqtt_user, mqtt_pass, T_CONEXION, 1, true, "offline")) {
+    client.subscribe(T_ANGULO);
+    client.subscribe(T_COMANDO);
+    client.subscribe(T_MODO, 1);
+    client.subscribe(T_OBJETIVO, 1);
+    client.publish(T_CONEXION, "online", true);
+  }
+}
+
+void tareaRed(void*) {
+  for (;;) {
+    if (Serial.available()) procesarComando(Serial.readStringUntil('\n'));
+    if (!client.connected()) reconnect(); else client.loop();
+
+    if (motorLlego) { motorLlego = false; publicarEstado("Posicion alcanzada: " + String(lamaAlLlegar, 1)); }
+    if (hayNivel && client.connected()) {
+      hayNivel = false;
+      char b[64];
+      snprintf(b, sizeof(b), "{\"tipo\":\"nivel\",\"LA\":%.1f,\"limpio\":%s}",
+               (float)nivelRapido, nivelLimpio ? "true" : "false");
+      client.publish(T_ACUSTICA, b);
+    }
+    if (hayVentana) { hayVentana = false; publicarVentana(ultima); }
+    vTaskDelay(pdMS_TO_TICKS(10));
+  }
+}
+
+// ===================== SETUP =====================
+void setup() {
+  Serial.begin(115200);
+  Serial.setTimeout(50);
+  muxSerial = xSemaphoreCreateMutex();
+
+  prefsCal.begin("sonometro", false);
+  offsetDB = prefsCal.getDouble("offset", OFFSET_TEORICO);
+  prefsCfg.begin("persiana", false);
+  objetivoDBA = prefsCfg.getFloat("objetivo", 40.0f);
+  atenVentana = prefsCfg.getFloat("ventana", 0.0f);
+  modoAuto    = prefsCfg.getBool("auto", false);
+
+  Wire.begin(I2C_SDA, I2C_SCL);
+  Wire.setClock(100000);
+  pinMode(ENABLE_PIN, OUTPUT);
+  digitalWrite(ENABLE_PIN, HIGH);                 // motor deshabilitado al arrancar
+  stepper.setMaxSpeed(2000);
+  stepper.setEnablePin(ENABLE_PIN);
+  stepper.setPinsInverted(false, false, true);
+  leerEncoder();
+  anguloObjetivo = anguloFiltrado;
+
+  prepararPonderacionA();
+  for (int u = 0; u < N_U; u++) UNIV[u] = U_MIN + (U_MAX - U_MIN) * u / (N_U - 1);
+  for (int r = 0; r < N_O; r++)
+    for (int u = 0; u < N_U; u++) MO[r][u] = gauss(UNIV[u], C_O[r], S_O);
+  iniciarI2S();
+
+  WiFi.begin(ssid, password);
+  for (uint32_t t0 = millis(); WiFi.status() != WL_CONNECTED && millis() - t0 < 10000;) delay(500);
+  espClient.setInsecure();
+  client.setServer(mqtt_server, mqtt_port);
+  client.setBufferSize(512);
+  client.setCallback(callback);
+
+  disableCore1WDT();                              // tareaMotor gira sin ceder al moverse
+  xTaskCreatePinnedToCore(tareaMotor,    "motor",    4096,  NULL, 3, NULL, 1);
+  xTaskCreatePinnedToCore(tareaAcustica, "acustica", 8192,  NULL, 2, NULL, 0);
+  xTaskCreatePinnedToCore(tareaRed,      "red",      10240, NULL, 1, NULL, 0);
+}
+
+void loop() { vTaskDelay(pdMS_TO_TICKS(1000)); }
